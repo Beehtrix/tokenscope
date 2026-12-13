@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/bdaly3412/tokenscope/schemas/today.json",
+  "title": "tokenscope today --json",
+  "description": "The last-24h summary printed by `tokenscope today --json`.",
+  "type": "object",
+  "required": [
+    "label", "days", "calendar", "calls", "weighted", "unknown_usage_calls",
+    "prev_unknown_usage_calls", "by_model", "by_profile", "by_project",
+    "truncated", "tools", "waste", "top_context", "windows"
+  ],
+  "properties": {
+    "label": { "type": "string" },
+    "days": { "type": "integer", "minimum": 1 },
+    "calendar": { "type": "boolean" },
+    "calls": { "type": "integer", "minimum": 0 },
+    "weighted": { "type": "number", "minimum": 0 },
+    "unknown_usage_calls": { "type": "integer", "minimum": 0 },
+    "prev_unknown_usage_calls": { "type": "integer", "minimum": 0 },
+    "prev_weighted": { "type": ["number", "null"] },
+    "change_pct": { "type": ["number", "null"] },
+    "by_model": { "type": "array", "items": { "type": "object" } },
+    "by_profile": { "type": "array", "items": { "type": "object" } },
+    "by_project": { "type": "array", "items": { "type": "object" } },
+    "truncated": {
+      "type": "object",
+      "required": ["by_model", "by_profile", "by_project"],
+      "additionalProperties": { "type": "boolean" }
+    },
+    "tools": { "type": "array", "items": { "type": "object" } },
+    "waste": { "type": "array", "items": { "type": "object" } },
+    "top_context": { "type": "number", "minimum": 0 },
+    "windows": { "type": "object" }
+  }
+}
