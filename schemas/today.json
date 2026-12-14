@@ -14,7 +14,7 @@
     "days": { "type": "integer", "minimum": 1 },
     "calendar": { "type": "boolean" },
     "calls": { "type": "integer", "minimum": 0 },
-    "weighted": { "type": "number", "minimum": 0 },
+    "weighted": { "type": ["number", "null"], "minimum": 0 },
     "unknown_usage_calls": { "type": "integer", "minimum": 0 },
     "prev_unknown_usage_calls": { "type": "integer", "minimum": 0 },
     "prev_weighted": { "type": ["number", "null"] },
@@ -76,12 +76,12 @@
       "type": "object",
       "required": ["used", "unknown_usage_calls", "lower_bound", "peak_in_data", "limit", "pct_of_peak", "pct_of_limit", "background_budget_pct"],
       "properties": {
-        "used": { "type": "integer", "minimum": 0 },
+        "used": { "type": ["integer", "null"], "minimum": 0 },
         "unknown_usage_calls": { "type": "integer", "minimum": 0 },
         "lower_bound": { "type": "boolean" },
-        "peak_in_data": { "type": "integer", "minimum": 0 },
-        "limit": { "type": ["integer", "string"] },
-        "pct_of_peak": { "type": "number" },
+        "peak_in_data": { "type": ["integer", "null"], "minimum": 0 },
+        "limit": { "type": ["number", "string"] },
+        "pct_of_peak": { "type": ["number", "string"] },
         "pct_of_limit": { "type": ["number", "string"] },
         "background_budget_pct": { "type": ["number", "string"] }
       }

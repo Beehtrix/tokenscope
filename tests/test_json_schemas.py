@@ -5,9 +5,13 @@ needs no third-party validator and runs in CI like every other test.
 """
 
 import json
+import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+from tokenscope import core
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = ROOT / "schemas"
@@ -112,5 +116,55 @@ def test_today_report_on_demo_data_matches_its_schema(tmp_path):
     # A populated report is the case the schema has to describe: the empty one
     # leaves every array empty.
     assert report["calls"] > 0
+    problems = check(SCHEMAS / "today.json", report)
+    assert not problems, "\n".join(problems)
+
+
+def write_unknown_usage_call(home, started_at):
+    """One successful call whose usage the provider never reported."""
+    db = home / "tokenscope" / "ledger.sqlite3"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    conn.executescript(core.SCHEMA)
+    conn.execute(
+        "INSERT INTO requests (event_id, request_id, kind, outcome, session_id,"
+        " provider, model, api_mode, started_at)"
+        " VALUES ('e1', 'r1', 'main', 'success', 's1', 'anthropic', 'claude',"
+        " 'messages', ?)",
+        (started_at,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_today_allows_an_unknown_total_when_every_call_has_no_usage(tmp_path):
+    """`summary.build` returns `weighted: None` when no call reported usage."""
+    home = tmp_path / "home"
+    write_unknown_usage_call(home, time.time() - 60)
+    report = run_json(home, "today")
+    assert report["calls"] == 1 and report["unknown_usage_calls"] == 1
+    assert report["weighted"] is None
+    problems = check(SCHEMAS / "today.json", report)
+    assert not problems, "\n".join(problems)
+
+
+def test_today_allows_a_fractional_route_limit(tmp_path):
+    """`limits.json` accepts any positive number, and the report passes it on."""
+    home = tmp_path / "home"
+    subprocess.run(
+        [sys.executable, "-m", "tokenscope", "demo", "--out", str(home), "--seed", "7"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    route = sorted(run_json(home, "today")["windows"])[0]
+    (home / "tokenscope").mkdir(parents=True, exist_ok=True)
+    (home / "tokenscope" / "limits.json").write_text(
+        json.dumps({"routes": {route: {"5h": 1000.5}}}), encoding="utf-8"
+    )
+    report = run_json(home, "today")
+    assert report["windows"][route]["5h"]["limit"] == 1000.5
     problems = check(SCHEMAS / "today.json", report)
     assert not problems, "\n".join(problems)
