@@ -1,7 +1,7 @@
 # Context-cost alert + handoff to the working folder
 
 Proxy, not billing. The tokenscope plugin registers `pre_llm_call` for the hub chat (Hermes profile `default`,
-no `parent_session_id`, platform not `cron`/`batch`). It reads this session's latest successful main-call prompt size
+no `parent_session_id`, platform not `cron`/`batch`, so **gateway chats count too**, not only local interactive sessions). It reads this session's latest successful main-call prompt size
 (`input_tokens`) from its own ledger and, at most once per level per session, returns `{"context": "<note>"}`.
 Hermes appends that note to the current user message (not the system prompt, so the cache prefix is stable).
 
@@ -14,13 +14,21 @@ Hermes appends that note to the current user message (not the system prompt, so 
 Levels re-arm when the prompt falls below 80% of `soon` (compression happened); dropping below `soon` alone only
 re-arms `now` (level back to 1).
 
-Lost-update tolerance: state is written atomically (unique tmp file, then replace; a failed write removes the tmp),
-but there is no lock. Two chats finishing a call at the same instant can overwrite each other's entry; the worst case
-is one repeated or one missed warning for that chat. Accepted on purpose.
+Lost-update protection: the read-modify-write of the state is serialised across processes by an advisory lock on
+`alert-state.json.lock` (OS-released if the holder crashes, so it cannot go stale), and the write itself is atomic
+(unique tmp file, then replace; a failed write removes the tmp). The hook waits at most 0.25 s for the lock; on a
+timeout or any lock error it writes anyway, as before, so a chat is never blocked or errored. Only in that fallback can
+two chats finishing a call at the same instant still overwrite each other's entry; the worst case is one repeated or one
+missed warning for that chat.
 
 Files (own data dir `<profile>/tokenscope/`, never config.yaml):
 - `alert-settings.json`, optional: `{"enabled": true, "auto_file": false, "cap": 160000, "soon": 120000, "now": 150000, "idle_s": 3600, "idle_min": 60000}`
 - `alert-state.json`: `{sid8: {"level": 0-2, "idle": 0|1}}`, newest 200 chats. No raw ids, no text.
+
+**Gateway chats.** Only `cron` and `batch` are skipped. A chat that reaches the `default` profile through a gateway platform gets the same note, so the
+model may be asked to write `<cwd>/.hermes-handoff/LATEST.md` (and suggest a fresh chat) from that conversation, where `<cwd>` is the folder the gateway
+chat runs in. TokenScope only adds the note; the file is written by the model through its own tools and approvals. `hermes tokenscope alert off` disables it
+for every chat.
 
 Safety net: `python -m tokenscope handoff --cwd <path>` writes `<cwd>/.hermes-handoff/auto-<timestamp>.md`
 (date, cwd, branch@7-char sha, and the 10 most recently modified file names in the top 2 levels; zero model calls) and

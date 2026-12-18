@@ -83,3 +83,43 @@ def test_every_server_string_goes_through_safe():
     for bad in (r", first\.title\)", r"(?<!safe\()first\.action\)", r", r\.title\)", r"(?<!safe\()\br\.action\)", r"h\(\"p\", null, d\.\w*note\)",
                 r"\}, c\.profile\)", r"\+ c\.profile \+", r"\+ p\.profile \+", r"\}, r\[nameKey\]\)", r"\}, name\)", r"\}, n\)"):
         assert not re.search(bad, SRC), bad
+
+
+@pytest.mark.parametrize("path", ["desktop/plugin.js", "dashboard/dist/index.js"])
+def test_pages_stay_in_the_active_profile_unless_the_user_picks_combined(path):
+    """Both pages describe "this profile's" usage: neither may send all=1 or a profile name; combining is a toggle that
+    only appears when the server says the host allows it, and switching scope drops the previous scope's report."""
+    src = (REPO / path).read_text(encoding="utf-8")
+    code = re.sub(r"//[^\n]*", "", src)
+    assert "all=1" not in code and "profile=" not in code
+    assert src.count('"scope=combined"') == 1 and "combined_available" in src and "Profiles to include" in src
+    # On a scope switch the previous scope's report is never kept; a remembered payload is painted only for the scope
+    # this mount's own /context answer reported (behaviour: test_use_api_behaviour.py).
+    assert "(p.scope === scope && p.data) || null" in src and "whoOf(rem) === verified" in src
+    assert re.search(r'const url = "/" \+ path \+ \(scope === "combined"', src)
+
+
+@pytest.mark.parametrize("path", ["desktop/plugin.js", "dashboard/dist/index.js"])
+def test_revisits_paint_remembered_data_and_revalidate_without_persisting_it(path):
+    """Reopening paints the last payload from memory (never storage), a stale server answer (data_age_s) is followed
+    by one refresh=1 request that joins the server's recomputation, the Refresh button asks for refresh=1, and a
+    payload is painted only for the profile the server just confirmed."""
+    src = (REPO / path).read_text(encoding="utf-8")
+    code = re.sub(r"//[^\n]*", "", src)
+    assert "localStorage" not in code and "sessionStorage" not in code and "indexedDB" not in code
+    assert "const lastPayload = new Map()" in code and "LAST_MAX" in code
+    assert 'typeof data.data_age_s === "number"' in code and code.count('"refresh=1"') == 2
+    assert "seqOf.get(url) === my" in code  # a late answer never replaces a newer remembered one
+
+
+@pytest.mark.parametrize("path", ["desktop/plugin.js", "dashboard/dist/index.js"])
+def test_primary_sections_are_requested_before_the_analytics(path):
+    """context, overview and windows read only the ledger; the four scan-backed analytics wait until those answered,
+    so a large history never queues the first paint behind them in the same server process."""
+    src = (REPO / path).read_text(encoding="utf-8")
+    assert "if (wait) return" in src and "[url, nonce, scope, wait]" in src
+    assert 'const held = ![ctx, ov, win].every((r) => r.n === nonce && r.phase !== "loading");' in src
+    for name in ("recommendations", "tools", "waste", "optimise"):
+        assert re.search(r'useApi\("' + name + r'\?days=" \+ DAYS, nonce, scope, held, verified\)', src), name
+    for name in ("context", "overview", "windows"):
+        assert not re.search(r'useApi\("' + name + r'[^)]*held\)', src), name

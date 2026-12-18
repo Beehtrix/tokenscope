@@ -435,3 +435,116 @@ def test_unknown_usage_is_left_out_of_projects_windows_and_digests_not_summed_as
     m = digest_metrics(home, None, 2, tomorrow)
     assert m['unknown_usage_calls'] == 2 and m['profiles']['default']['unknown_usage_calls'] == 2
     assert m['weighted'] == digest_metrics(make_home(tmp_path / 'clean'), None, 2, tomorrow)['weighted']
+
+
+def test_load_tool_results_call_in_other_session_and_boundary(tmp_path):
+    """A result resolves its path/family from a call recorded in ANOTHER session, and the re-read count stops at a
+    compression summary (pins the single-pass loader against the quadratic one it replaced)."""
+    from tokenscope import sources
+    home = tmp_path / 'h'
+    home.mkdir()
+    rd = json.dumps([{'id': 'c1', 'function': {'name': 'read_file', 'arguments': json.dumps({'path': 'C:/a/f.py'})}}])
+    with sqlite3.connect(home / 'state.db') as c:
+        c.execute('CREATE TABLE messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp,'
+                  ' _compressed_summary INTEGER DEFAULT 0, active INTEGER DEFAULT 1, id INTEGER PRIMARY KEY AUTOINCREMENT)')
+        c.executemany('INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp,'
+                      ' _compressed_summary) VALUES (?,?,?,?,?,?,?,?)', [
+            ('zzz', 'assistant', '', None, rd, None, 1, 0),                    # the call lives in a later-sorting session
+            ('aaa', 'tool', 'x' * 400, 'c1', None, 'read_file', 2, 0),
+            ('aaa', 'assistant', '', None, None, None, 3, 0), ('aaa', 'assistant', '', None, None, None, 4, 0),
+            ('aaa', 'user', 'summary', None, None, None, 5, 1),               # boundary
+            ('aaa', 'assistant', '', None, None, None, 6, 0),
+            ('aaa', 'tool', 'y' * 400, 'c9', None, 'terminal', 7, 0)])
+    rows = {r['tool']: r for r in sources.load_tool_results(home)}
+    assert rows['read_file']['path'] == 'C:/a/f.py' and rows['read_file']['later_calls'] == 2
+    assert rows['read_file']['bounded'] is True
+    assert rows['terminal']['later_calls'] == 0 and rows['terminal']['bounded'] is False and rows['terminal']['family'] == 'other'
+
+
+def test_load_tool_results_same_call_id_in_two_sessions_prefers_own_session(tmp_path):
+    import sqlite3
+    home = tmp_path / 'h'
+    home.mkdir()
+    rd = lambda p: json.dumps([{'id': 'call_0', 'function': {'name': 'read_file', 'arguments': json.dumps({'path': p})}}])  # noqa: E731
+    with sqlite3.connect(home / 'state.db') as c:
+        c.execute('CREATE TABLE messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp,'
+                  ' id INTEGER PRIMARY KEY AUTOINCREMENT)')
+        c.executemany('INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp)'
+                      ' VALUES (?,?,?,?,?,?,?)', [
+                          ('a', 'assistant', '', None, rd('/a.py'), None, 1), ('a', 'tool', 'x' * 50, 'call_0', None, 'read_file', 2),
+                          ('b', 'assistant', '', None, rd('/b.py'), None, 3), ('b', 'tool', 'x' * 50, 'call_0', None, 'read_file', 4)])
+    from tokenscope.sources import load_tool_results
+    rows = load_tool_results(home, big_tokens=20000)
+    assert {r['session']: r['path'] for r in rows} == {'a': '/a.py', 'b': '/b.py'}
+
+
+def test_load_requests_columns_subset_matches_full_rows(tmp_path):
+    from tokenscope import attrib, sources
+    home = make_home(tmp_path)
+    full = sources.load_requests(home)
+    cols = attrib.WASTE_COLUMNS
+    part = sources.load_requests(home, columns=cols)
+    assert len(part) == len(full) > 0
+    assert all(set(r) == {*cols, 'profile'} for r in part)
+    assert [{k: r[k] for k in (*cols, 'profile')} for r in full] == part  # same rows, same order
+    for bad in (('started_at FROM requests; --',), 'started_at', (), ('kind',), ('started_at', 'no_such_column')):
+        with pytest.raises(ValueError):
+            sources.load_requests(home, columns=bad)
+    # waste_report reads only WASTE_COLUMNS: same findings from the narrow rows
+    assert attrib.waste_report(part, []) == attrib.waste_report(full, [])
+
+
+def test_distinctive_scans_distinct_lines_same_tokens():
+    from tokenscope import sources
+
+    def whole_text(text, cap=5000):  # the original: both patterns over the whole text
+        found = {t.lower() for rx in (sources._PATHISH, sources._IDISH) for t in rx.findall(text[:400_000]) if len(t) >= 6}
+        return sorted(found, key=len, reverse=True)[:cap]
+
+    atoms = ['a.py', 'data.json', 'abc123def456', 'x-1234567890-y', '\n', '\n', '\r\n', ' ', 'foo_bar.c', '-', '.', 'é.txt',
+             '1' * 12, 'tok-en-9', 'a' * 70 + '1', '\t', '/usr/lib/libz.so.1', 'ID0123456789']
+    import random
+    rng = random.Random(7)
+    for _ in range(1500):
+        t = ''.join(rng.choice(atoms) for _ in range(rng.randint(0, 60)))
+        assert sorted(sources.distinctive(t)) == sorted(whole_text(t)), repr(t)
+    head = 'keep_me.py\n'  # a file name that straddles the 400,000-char cut: only its first 10 chars are kept
+    edge = head + 'x' * (399_990 - len(head) - 1) + '\n' + 'abcdefghij12345.py'
+    assert edge.index('abcdefghij12345.py') == 399_990
+    assert sources.distinctive(edge) == whole_text(edge) == ['keep_me.py']
+    assert 'abcdefghij12345.py' in sources._PATHISH.findall(edge)  # so the cut, not the patterns, dropped it
+
+
+def test_load_requests_columns_skips_ledger_without_requests_table(tmp_path):
+    from tokenscope import sources
+    home = make_home(tmp_path)
+    broken = home / 'profiles' / 'empty' / 'tokenscope' / 'ledger.sqlite3'
+    broken.parent.mkdir(parents=True)
+    sqlite3.connect(broken).close()  # a ledger file with no requests table
+    rows = sources.load_requests(home, columns=('started_at', 'kind'))
+    assert rows and {r['profile'] for r in rows} == {r['profile'] for r in sources.load_requests(home)} - {'empty'}
+
+
+def test_distinctive_cap_ties_are_deterministic():
+    from tokenscope import sources
+    tokens = [f'file{i:03d}.py' for i in range(50)]  # 50 equal-length tokens
+    a = sources.distinctive(' '.join(tokens), cap=5)
+    b = sources.distinctive(' '.join(reversed(tokens)), cap=5)
+    assert a == b == tokens[:5]
+
+
+def test_command_family_cache_matches_uncached_lexing():
+    from tokenscope import sources
+    cmds = ['git status', 'git status', "echo 'unbalanced", "bash -c 'pytest -q'", 'cd x && npm test', 'FOO=1 python a.py',
+            'for f in *; do echo $f; done', 'sudo', '', 'x' * 5000, 'git ' + 'a ' * 3000, r'C:\tools\git.exe log', None, 42]
+    sources._family_of.cache_clear()
+    for c in cmds * 2:  # second pass is served from the cache
+        want = sources._lex_family(c, 0) if isinstance(c, str) else 'other'
+        assert sources.command_family(c) == want, c
+    assert sources._family_of.cache_info().hits > 0
+    assert sources._family_of.cache_info().currsize <= sources._family_of.cache_info().maxsize
+    big = 'git ' + 'b ' * 3000  # over _MEMO_MAX_LEN and not used above: lexed every time, never pinned in the cache
+    before = sources._family_of.cache_info()
+    assert sources.command_family(big) == 'git' and sources.command_family(big) == 'git'
+    after = sources._family_of.cache_info()
+    assert (after.currsize, after.misses, after.hits) == (before.currsize, before.misses, before.hits)

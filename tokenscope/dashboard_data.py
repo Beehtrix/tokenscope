@@ -43,15 +43,15 @@ def overview(home, only=None, days=7, now=None):
         return {k: to_100([[n, round(100 * w / total)] for n, w in d[k]] if k == 'by_project' else d[k], d['truncated'][k] or (k == 'by_project' and sum(w for _, w in d[k]) < (d['weighted'] or 0)))  # left-out weight = cut
                 if k.startswith('by_') else d[k] for k in keep}
 
-    return dict(label=LABEL, week_days=days, today=pick(summary.build(home, _only(only), 1, now)),
-                week=pick(summary.build(home, _only(only), days, now)))
+    return dict(label=LABEL, week_days=days, today=pick(summary.build(home, _only(only), 1, now, light=True, scope_sessions=True)),  # light: no tool/waste scan the page never shows
+                week=pick(summary.build(home, _only(only), days, now, light=True, scope_sessions=True)))
 
 
 def _breakdown(home, only, days, now, pad=0):
     """(rows from the last `days` (+pad) days, session meta, config multipliers) for the breakdown routes."""
     now = now or time.time()
     cfg = sources.load_config(home)
-    return (sources.load_requests(home, _only(only), now - (days + pad) * 86400), sources.load_sessions(home),
+    return (sources.load_requests(home, _only(only), now - (days + pad) * 86400), sources.load_sessions(home, _only(only)),
             cfg.get('multipliers'), now)
 
 
@@ -89,7 +89,7 @@ def tools(home, only=None, days=7, now=None):
 def waste(home, only=None, days=7, now=None):
     now = now or time.time()
     since = now - days * 86400
-    d = attrib.waste_report(sources.load_requests(home, _only(only), since),
+    d = attrib.waste_report(sources.load_requests(home, _only(only), since, columns=attrib.WASTE_COLUMNS),
                             sources.load_tool_results(home, _only(only), since))
     return dict(days=days, heuristic_note=d['heuristic_note'], estimate_note='tokens are chars/4 or ledger counts: estimates',
                 findings=[dict(what=f['kind'].replace('_', ' '), kind=f['kind'], count=f['count'], tokens=f['tokens'],
@@ -111,7 +111,7 @@ def windows(home, only=None, now=None):
     now = now or time.time()
     cfg = sources.load_config(home)
     d = attrib.windows_report(sources.load_requests(home, _only(only), now - 7 * 86400), now,
-                              multipliers=cfg.get('multipliers'), meta=sources.load_sessions(home),
+                              multipliers=cfg.get('multipliers'), meta=sources.load_sessions(home, _only(only)),
                               route_limits=cfg.get('routes'))
     return dict(label=d['label'], interactive_reserve=d['interactive_reserve'], routes=d['routes'],
                 note='limit is "unknown" unless set in limits.json; account is not recorded, route = provider')
@@ -151,7 +151,7 @@ def recommendations(home, only=None, days=7, now=None, context=True):
     def add(slot, kind, title, evidence, action, confidence):
         recs[slot] = dict(kind=kind, title=title, evidence=evidence, action=action, confidence=confidence)
 
-    proj = attrib.projects_report(rows, sources.load_sessions(home), top=50, multipliers=cfg.get('multipliers'))
+    proj = attrib.projects_report(rows, sources.load_sessions(home, _only(only)), top=50, multipliers=cfg.get('multipliers'))
     # shares among calls with known usage; a project with none (weighted None) adds nothing to either side
     total = sum(p['weighted'] or 0 for p in proj['projects'])
     home_w = next((p['weighted'] or 0 for p in proj['projects'] if p['project'] == attrib.NO_PROJECT), 0)
@@ -186,3 +186,23 @@ def recommendations(home, only=None, days=7, now=None, context=True):
     out = dict(days=days, label=LABEL, note='rule-based from measured data; no savings are promised',
                recommendations=[dict(rank=i, **r) for i, r in enumerate(ordered[:MAX_RECS], 1)])
     return with_context(out, home, only, now) if context else out
+
+
+def optimise(home, only=None, days=7, now=None):
+    """The `tokenscope optimise` findings for the dashboard: the engine's own text and numbers, pre-formatted here so the
+    page computes nothing. Scope values are names (tool, profile, model), never paths or session ids."""
+    from . import optimise as op
+    # Shared outcome and experiment stores have no trusted profile ownership, even for a combined scope.
+    doc = op.build(home, only, days, now, scope_sessions=True, include_shared_evidence=False)
+    c = doc['coverage']
+    keep = lambda f: dict(  # noqa: E731
+        priority=f['priority'], id=f['id'], rule=f['rule'], status=f['status'], evidence_level=f['evidence_level'],
+        title=f['title'], scope=', '.join(f"{k} {', '.join(v) if isinstance(v, list) else v}" for k, v in f['scope'].items() if k != 'source'),
+        impact=op._impact_line(f), action=f['recommendation']['action'], risk=(f['recommendation']['tradeoffs'] or [None])[0],
+        verify=f['verification'].get('method', '').replace('_', ' '), limitations=f['limitations'][:2],
+        overlaps_with=f['overlaps_with'], inspect=f['inspect'][0])
+    return dict(days=days, label=LABEL, schema=doc['schema'], conclusion=doc['conclusion'],
+                coverage=dict(covered_days=c['covered_days'], requested_days=c['requested_days'],
+                              retention_limited=c['retention_limited'], outcomes_joined=c['outcomes']['joined']),
+                total=len(doc['findings']), findings=[keep(f) for f in doc['findings'][:MAX_RECS]],
+                note='impacts overlap and are not additive; nothing is changed automatically')

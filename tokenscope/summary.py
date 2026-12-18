@@ -40,7 +40,7 @@ def calendar_bounds(days, now):
     return day.timestamp(), (day - datetime.timedelta(days=7 if days > 1 else 1)).timestamp()
 
 
-def build(home, only=None, days=1, now=None, home_dir=None, calendar=False, multipliers=None):
+def build(home, only=None, days=1, now=None, home_dir=None, calendar=False, multipliers=None, light=False, scope_sessions=False):
     now = now or time.time()
     cfg = load_config(home)
     mult = {**(cfg.get('multipliers') or {}), **(multipliers or {})}  # explicit multipliers win over limits.json
@@ -52,12 +52,12 @@ def build(home, only=None, days=1, now=None, home_dir=None, calendar=False, mult
     rows = load_requests(home, only, since=pstart)
     cur = [r for r in rows if r['started_at'] > start]
     prev = [r for r in rows if pstart <= r['started_at'] <= pend and r['started_at'] <= start]
-    meta = load_sessions(home)
-    results = load_tool_results(home, only, since=start)
+    meta = load_sessions(home, only if scope_sessions else None)  # scope_sessions: session metadata stays inside `only`
+    results = [] if light else load_tool_results(home, only, since=start)  # light: the caller wants no tools/waste
     by = _weigh(cur, meta, mult)
     proj = projects_report(cur, meta, home_dir=home_dir, top=4, multipliers=mult)  # one extra row only tells us the list was cut
-    tools = tools_report(results, top=3)
-    waste = waste_report(cur, results)
+    tools = dict(tools=[]) if light else tools_report(results, top=3)
+    waste = dict(findings=[]) if light else waste_report(cur, results)
     total = sum(by['model'].values())
     ptotal = sum(_weighted_total(r, DEFAULT_WEIGHTS, mult, meta) for r in prev if usage_known(r))
     unknown, punknown = sum(not usage_known(r) for r in cur), sum(not usage_known(r) for r in prev)
@@ -72,8 +72,8 @@ def build(home, only=None, days=1, now=None, home_dir=None, calendar=False, mult
                 truncated=dict(by_model=len(by['model']) > 3, by_profile=len(by['profile']) > 3, by_project=len(proj['projects']) > 3),
                 tools=tools['tools'], waste=waste['findings'],
                 top_context=max((prompt_size(r) for r in cur if r['kind'] == 'main'), default=0),
-                windows=windows_report(load_requests(home, only, since=now - 7 * 86400), now,
-                                       multipliers=mult, meta=meta, route_limits=cfg.get('routes'))['routes'])
+                windows=[] if light else windows_report(load_requests(home, only, since=now - 7 * 86400), now,
+                                                        multipliers=mult, meta=meta, route_limits=cfg.get('routes'))['routes'])
 
 
 def first_action(d):
@@ -81,8 +81,10 @@ def first_action(d):
     best = max(d['waste'], key=lambda f: f['tokens'], default=None)
     if best:
         return f"{best['kind'].replace('_', ' ')} ({best['tokens']:,} tokens, worst: {best['worst']}): {best['fix']}"
-    if d['by_model'] and d['by_model'][0][1] >= 50:
-        return f"{d['by_model'][0][0]} is {d['by_model'][0][1]}% of weighted use: route routine work to a cheaper model"
+    if d['by_model'] and d['by_model'][0][1] >= 50:  # usage share alone is no evidence for a model change (optimise R05)
+        model, pct = d['by_model'][0]
+        return (f'{model} is {pct}% of weighted use; usage share alone does not justify a model change '
+                '(record outcomes, then run `tokenscope optimise`)')
     return 'no waste finding in this period; nothing to change first'
 
 

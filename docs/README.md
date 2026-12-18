@@ -1,15 +1,20 @@
 # Documentation index
 
+- [quickstart.md](quickstart.md): `tokenscope init`, the first command to run: finds your agents' data, ingests it and says what to run next.
 - [evidence.md](evidence.md): what is verified and what is not, plus limitations.
 - [context-alert.md](context-alert.md): the context alert, its settings and the handoff note.
 - [core.md](core.md): observer, CLI, install and remove, accounting contract, verification.
 - [ledger-pilot.md](ledger-pilot.md): per-profile settings, retention, disk admission, named-profile and rollback evidence.
 - [dashboard.md](dashboard.md): dashboard tab, install, what each figure means.
 - [pilot-check.md](pilot-check.md): daily reconciliation check.
+- [recommendations.md](recommendations.md): `optimise`, evidence-based recommendations: what to change, why, and how to verify it ([validation](recommendations-validation.md)).
 - [profile.md](profile.md): `profile`, the efficiency profiler report (where the context went, repeated reads, costly sessions, cost per success).
 - [demo.md](demo.md): `demo`, a deterministic synthetic Hermes home for screenshots, docs and tests.
 - [outcomes.md](outcomes.md): `check` budget gate and `outcomes` cost per verified success.
+- [plugins.md](plugins.md): Claude Code and Codex plugins (hooks that refresh the ledger in the background, skills), install, privacy, directory status.
 - [claude-code.md](claude-code.md): `tokenscope ingest claude-code`: Claude Code usage as agent `claude-code`, plus tool/file-read waste from transcripts.
+- [mcp.md](mcp.md): `tokenscope mcp`: a read-only MCP server exposing usage, waste, cache and recommendation reports as tools (unreleased).
+- [statusline.md](statusline.md): `tokenscope statusline`: a one-line Claude Code status bar (context, cache, model, tokens in 24 h; unreleased).
 - [sdk.md](sdk.md): `tokenscope.sdk` and `tokenscope record`: record usage from any agent (schema, token semantics, storage).
 - [eval.md](eval.md): regression eval harness: run task suites, compare runs, gate CI.
 - [otel.md](otel.md): `tokenscope ingest otlp` and the loopback `otlp-receiver`: OTLP/JSON GenAI spans and Claude Code log events, mappings, privacy, Claude Code setup.

@@ -12,6 +12,16 @@ from tokenscope.observer import Observer
 HOOK = 'post_api_request'
 
 
+def _close_until(path, requests):
+    """Start and close an Observer until the ledger holds `requests` rows. Shutdown housekeeping is optional: close()
+    skips it when little of its time is left, so on a slow machine one cycle may prune nothing."""
+    for _ in range(20):
+        assert Observer(path).close()
+        if core.summary(path)['requests'] == requests:
+            return
+    raise AssertionError(f"{core.summary(path)['requests']} requests left, expected {requests}")
+
+
 def test_retention_uses_receipt_time_and_preserves_replay_window(tmp_path, monkeypatch):
     path = tmp_path / 'ledger.sqlite3'
     now = time.time()
@@ -25,7 +35,7 @@ def test_retention_uses_receipt_time_and_preserves_replay_window(tmp_path, monke
     now += 50
     assert not core.record(path, HOOK, old)
     now += 1
-    assert Observer(path).close()
+    _close_until(path, 1)
     with closing(sqlite3.connect(path)) as db:
         assert db.execute('SELECT request_id FROM requests').fetchall() == [('second',)]
         assert dict(db.execute('SELECT * FROM observer_health'))['pruned'] == 1
@@ -151,8 +161,7 @@ def test_migration_preserves_old_identity_for_full_window(tmp_path, monkeypatch)
     assert core.summary(path)['requests'] == 1
     assert not core.record(path, HOOK, payload)
     now += 1
-    assert Observer(path).close()
-    assert core.summary(path)['requests'] == 0
+    _close_until(path, 0)
 
 
 def test_shorter_runtime_window_does_not_expire_existing_replay_keys(tmp_path, monkeypatch):
@@ -165,6 +174,29 @@ def test_shorter_runtime_window_does_not_expire_existing_replay_keys(tmp_path, m
     monkeypatch.setenv('TOKENSCOPE_RETENTION_SECONDS', '1')
     assert core.record(path, HOOK, {'api_request_id': 'new'})
     now += 2
-    assert Observer(path).close()
-    assert core.summary(path)['requests'] == 1
+    _close_until(path, 1)
     assert not core.record(path, HOOK, old)
+
+
+def test_maintain_survives_a_ledger_without_a_retention_row(tmp_path):
+    """Ledgers written by `tokenscope demo` before 0.8.1 have the table but no row; housekeeping must not crash
+    (it runs on the observer's writer thread, so an exception there stops all recording)."""
+    path = tmp_path / 'ledger.sqlite3'
+    with closing(sqlite3.connect(path)) as db:
+        for statement in core.SCHEMA.strip().split(';')[:-1]:
+            db.execute(statement)
+        db.commit()
+    db = core.connect_writer(path, max_bytes=64 * 1024 * 1024, retention_seconds=60)
+    try:
+        assert db.execute('SELECT COUNT(*) FROM ledger_retention').fetchone()[0] == 0  # the case under test
+        core.maintain(db, path, 64 * 1024 * 1024)
+    finally:
+        db.close()
+
+
+def test_demo_ledgers_carry_the_retention_row(tmp_path):
+    from tokenscope.cli import main
+    assert main(['demo', '--out', str(tmp_path / 'demo'), '--anchor', 'fixed']) == 0
+    for ledger in (tmp_path / 'demo').rglob('ledger.sqlite3'):
+        with closing(sqlite3.connect(ledger)) as db:
+            assert db.execute('SELECT COUNT(*) FROM ledger_retention').fetchone()[0] == 1

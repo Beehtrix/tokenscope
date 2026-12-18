@@ -42,9 +42,11 @@ group where it differed, the last line held the maximum). TokenScope keeps the f
 `output_tokens`. Lines with neither id are skipped (`no_response_id`). The same response appearing in two files counts
 once per run. The same response in two files is merged first (first timestamp, largest `output_tokens`, missing input parts filled
 from later lines). A file modified in the last 120 s may still be streaming: its newest response is left out
-(`skipped.in_progress`) and picked up by the next run. Limit: a single content block that takes longer than 120 s to
-generate (a long thinking block, a large Write) can still be stored with a partial `output_tokens`, and a stored row is
-not updated by later runs. `--since` is judged
+(`skipped.in_progress`) and picked up by the next run. A single content block that takes longer than 120 s to
+generate (a long thinking block, a large Write) can still be stored with a partial `output_tokens`; since v0.8.2 a later
+run completes that row in place (`upgraded` in the JSON output): `output_tokens` is raised to the larger value and input
+parts that were unknown are filled. Nothing is ever lowered and no second row is added, so ingest stays idempotent and
+an older copy of a transcript cannot undo a later run. `--since` is judged
 on a response's first line.
 
 ## Time, subagents
@@ -85,6 +87,8 @@ Unreadable or corrupt lines are skipped and counted; error messages carry no tra
 
 ## Auto-ingest at session end
 
+The simplest way is the [TokenScope plugin](plugins.md): `claude plugin marketplace add bdaly3412/tokenscope` and `claude plugin install tokenscope@tokenscope`. Its hooks start a detached, debounced ingest and never block or fail a session. The manual alternative follows.
+
 Claude Code's `SessionEnd` hook runs a command when a session terminates (reference:
 https://code.claude.com/docs/en/hooks, retrieved 2026-12-13). In `~/.claude/settings.json`:
 
@@ -98,7 +102,7 @@ https://code.claude.com/docs/en/hooks, retrieved 2026-12-13). In `~/.claude/sett
 }
 ```
 
-The hook receives session JSON on stdin, which TokenScope ignores. Re-ingesting is idempotent.
+The hook receives session JSON on stdin, which TokenScope ignores. Re-ingesting is idempotent. This blocks until the ingest finishes (seconds on a large history, past the default 1.5 s `SessionEnd` budget), which is why the plugin uses `tokenscope hook claude-code` instead.
 
 ## Safety limits
 

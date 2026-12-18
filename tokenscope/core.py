@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -10,8 +11,18 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
 HOOKS = ('post_api_request', 'api_request_error', 'post_auxiliary_call')
-SCHEMA = '''
+# Ledger schema version, stored as PRAGMA user_version. Every schema change adds a numbered step to UPGRADE_STEPS below
+# and bumps this constant (docs/core.md, "Versioning policy"). The numbers follow the shipped history:
+#   1  baseline: requests, task_bindings, observer_health
+#   2  receipt-time retention: request_receipts, its index, ledger_retention
+#   3  cache_fingerprints (with its later columns and expiry index) and request_timing
+# A ledger from before versioning reads 0; its real tables decide where it stands (_inferred_version).
+LEDGER_SCHEMA_VERSION = 3
+# Per-step DDL, frozen once released (see UPGRADE_STEPS); SCHEMA is composed from it, so SCHEMA cannot be edited
+# without editing a released step.
+SCHEMA_V1 = '''
 CREATE TABLE IF NOT EXISTS requests (
     event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, kind TEXT NOT NULL,
     outcome TEXT NOT NULL, session_id TEXT, turn_id TEXT, hermes_task_id TEXT,
@@ -22,10 +33,12 @@ CREATE TABLE IF NOT EXISTS requests (
 );
 CREATE TABLE IF NOT EXISTS task_bindings (hermes_task_id TEXT PRIMARY KEY, task_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS observer_health (name TEXT PRIMARY KEY, count INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS request_receipts (event_id TEXT PRIMARY KEY, retain_until REAL NOT NULL);
+'''
+SCHEMA_V2 = '''CREATE TABLE IF NOT EXISTS request_receipts (event_id TEXT PRIMARY KEY, retain_until REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS request_receipts_expiry ON request_receipts(retain_until);
 CREATE TABLE IF NOT EXISTS ledger_retention (legacy_retain_until REAL);
 '''
+SCHEMA = SCHEMA_V1 + SCHEMA_V2
 # Keyed hashes of request segments for cache-bust diagnosis (docs/cache-bust.md). Added after 0.2.x; no text.
 CACHE_FINGERPRINTS = '''CREATE TABLE IF NOT EXISTS cache_fingerprints (
     session_id TEXT NOT NULL, api_request_id TEXT NOT NULL, started_at REAL, key_id TEXT,
@@ -48,6 +61,15 @@ FINGERPRINT_INSERT = (f"INSERT OR REPLACE INTO cache_fingerprints ({', '.join(FI
 REQUEST_TIMING = '''CREATE TABLE IF NOT EXISTS request_timing (
     event_id TEXT PRIMARY KEY, first_chunk_at REAL, finish_reason TEXT
 ) WITHOUT ROWID'''
+# Every report reads a date window (`started_at >= ?`) and the context view reads the latest call (ORDER BY started_at
+# DESC LIMIT 1). Without this index each is a scan (and sort) of the whole ledger: 0.22 s for the latest call on a
+# 650k-row ledger, under 0.1 ms with it. Cost: about 8.5% more ledger bytes, one B-tree append per row (rows arrive
+# in time order) and a one-time build (0.5 s at 650k rows, on the observer's writer thread, never the hook).
+# Not a numbered schema step: it changes no row or column, every reader is correct with or without it (SQLite plans
+# either way), and a version bump would make an older tokenscope refuse the ledger. It is built only when the disk
+# budget admits it (ensure_request_index), so it never pushes a full ledger past TOKENSCOPE_MAX_BYTES.
+REQUEST_INDEX = 'CREATE INDEX IF NOT EXISTS requests_started ON requests(started_at)'
+REQUEST_INDEX_BYTES_PER_ROW = 48  # measured ~42 (8-byte REAL key + rowid + cell overhead); rounded up
 
 
 class Request(tuple):
@@ -171,6 +193,24 @@ class LedgerFull(sqlite3.DatabaseError):
     """A write was refused by the ledger's disk admission policy."""
 
 
+class LedgerTooNew(sqlite3.DatabaseError):
+    """The ledger was written by a newer tokenscope (its ``PRAGMA user_version`` is above ours). A subclass of
+    ``sqlite3.DatabaseError`` so every writer path that already survives an unwritable ledger survives this too."""
+
+
+_newer_warned = False
+
+
+def _refuse_newer(path, version):
+    # Once per process: the hook retries on every event, and a warning per call would flood the Hermes log.
+    global _newer_warned
+    if not _newer_warned:
+        _newer_warned = True
+        logger.warning('TokenScope ledger %s was written by a newer tokenscope (schema %d, this version supports up to '
+                       '%d) and will not write to it. Upgrade tokenscope.', path, version, LEDGER_SCHEMA_VERSION)
+    raise LedgerTooNew(f'ledger schema {version} is newer than supported {LEDGER_SCHEMA_VERSION}')
+
+
 def ledger_bytes(db_path):
     path = Path(db_path)
     total = 0
@@ -205,8 +245,8 @@ def _has_table(db, name):
     return db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (name,)).fetchone() is not None
 
 
-def _has_retention_schema(db):
-    return _has_table(db, 'ledger_retention')
+def _ledger_version(db):
+    return db.execute('PRAGMA user_version').fetchone()[0]
 
 
 def _additive_schema_current(db):
@@ -216,6 +256,22 @@ def _additive_schema_current(db):
     return all(name in columns for name, _ in FINGERPRINT_ADDED) and _has_table(db, 'request_timing')
 
 
+WRITER_TIMEOUT = 0.05  # seconds a writer waits for a busy ledger: short, so a hot path never stalls; `ingest` raises it
+
+
+def _switch_to_wal(db):
+    """SQLite does not call the busy handler for a journal-mode change, so two writers opening a brand-new ledger
+    at once would fail one of them at once, whatever the timeout. Wait it out here, for the same WRITER_TIMEOUT."""
+    deadline = time.monotonic() + WRITER_TIMEOUT
+    while True:
+        try:
+            return db.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if not _busy_error(error) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
+
+
 def connect_writer(db_path, *, max_bytes=None, retention_seconds=None):
     max_bytes = max_ledger_bytes() if max_bytes is None else max_bytes
     retention_seconds = retention_window() if retention_seconds is None else retention_seconds
@@ -223,45 +279,56 @@ def connect_writer(db_path, *, max_bytes=None, retention_seconds=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() and ledger_bytes(path) + 256 * 1024 > max_bytes:
         raise LedgerFull('TokenScope ledger disk budget exhausted')
-    db = sqlite3.connect(path, timeout=0.05)
+    db = sqlite3.connect(path, timeout=WRITER_TIMEOUT)
     try:
+        # First, before any pragma or write that could touch a ledger from a newer tokenscope.
+        if (version := _ledger_version(db)) > LEDGER_SCHEMA_VERSION:
+            _refuse_newer(path, version)
         mode = db.execute('PRAGMA journal_mode').fetchone()[0]
         if mode != 'wal':
             if ledger_bytes(path) + 256 * 1024 > max_bytes:
                 raise LedgerFull('TokenScope ledger disk budget exhausted')
-            if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            if _switch_to_wal(db) != 'wal':
                 raise sqlite3.OperationalError('TokenScope ledger requires WAL')
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA wal_autocheckpoint=0')
         db.execute('PRAGMA cache_spill=OFF')
         db.execute('PRAGMA temp_store=MEMORY')
-        if not _has_retention_schema(db):
-            with writer_transaction(db):
-                if not _has_retention_schema(db):
-                    for statement in SCHEMA.strip().split(';')[:-1]:
-                        db.execute(statement)
-                    db.execute('''INSERT INTO ledger_retention
-                        SELECT CASE WHEN EXISTS (SELECT 1 FROM requests) THEN ? END''',
-                               (time.time() + retention_seconds,))
-                    admit(db, path, max_bytes)
-        if not _additive_schema_current(db):  # additive, so a ledger from any earlier release gains it
+        _upgrade(db, RETENTION_VERSION, retention_seconds, lambda: admit(db, path, max_bytes))
+        try:
             # Deliberately not gated by admit(): the table, its index and the added columns take a few pages. Gating
             # them would make a ledger already at its budget fail to open, so housekeeping could never prune it back
             # under budget and every later request row would be lost, with the feature on or off.
-            try:
-                with writer_transaction(db):
-                    _migrate_fingerprints(db)
-            except sqlite3.Error as error:
-                if _busy_error(error):
-                    raise  # another writer: the caller retries the open, as for any busy write
-                # A full disk or an I/O error: the transaction rolled back, so the ledger is exactly as it was. Open
-                # it without the table, as before it existed: request rows still land, housekeeping skips the table
-                # (maintain() checks for it), a fingerprint write fails into its own counters, and the next open
-                # tries again.
+            _upgrade(db, LEDGER_SCHEMA_VERSION, retention_seconds)
+        except LedgerTooNew:
+            raise
+        except sqlite3.Error as error:
+            if _busy_error(error):
+                raise  # another writer: the caller retries the open, as for any busy write
+            # A full disk or an I/O error: the transaction rolled back, so the ledger is exactly as it was. Open
+            # it without the table, as before it existed: request rows still land, housekeeping skips the table
+            # (maintain() checks for it), a fingerprint write fails into its own counters, and the next open
+            # tries again.
+        ensure_request_index(db, path, max_bytes)
         return db
     except BaseException:
         db.close()
         raise
+
+
+def ensure_request_index(db, path, max_bytes):
+    """Build requests_started if it is missing and the disk budget admits it. Fail soft: a busy, full or failing
+    ledger is left without it (reads scan, as before it existed) and the next writer open tries again."""
+    try:
+        if _has_table(db, 'requests_started'):
+            return True
+        rows = db.execute('SELECT count(*) FROM requests').fetchone()[0]
+        with writer_transaction(db):
+            admit(db, path, max_bytes, reserve=rows * REQUEST_INDEX_BYTES_PER_ROW)
+            db.execute(REQUEST_INDEX)
+        return True
+    except (sqlite3.Error, OSError):  # LedgerFull is an sqlite3.DatabaseError; admit() stats the file
+        return False
 
 
 def _busy_error(error):
@@ -276,6 +343,62 @@ def _migrate_fingerprints(db):
             db.execute(f'ALTER TABLE cache_fingerprints ADD COLUMN {name} {kind}')
     db.execute(FINGERPRINT_INDEX)
     db.execute(REQUEST_TIMING)  # the 0.6 timing table rides the same additive, un-admitted migration
+
+
+RETENTION_VERSION = 2
+
+
+def _step_baseline(db, retention_seconds):
+    for statement in SCHEMA_V1.strip().split(';')[:-1]:
+        db.execute(statement)
+
+
+def _step_retention(db, retention_seconds):
+    for statement in SCHEMA_V2.strip().split(';')[:-1]:
+        db.execute(statement)
+    # Rows an older ledger already holds have no receipt time: they get one full window from this upgrade.
+    db.execute('''INSERT INTO ledger_retention
+        SELECT CASE WHEN EXISTS (SELECT 1 FROM requests) THEN ? END''', (time.time() + retention_seconds,))
+
+
+def _step_fingerprints(db, retention_seconds):
+    _migrate_fingerprints(db)  # looked up at call time, so a test can swap it
+
+
+# Ordered and idempotent: each step is safe to run on a ledger that already has its tables. Never edit a released
+# step or its DDL constant: add a new numbered step instead, or ledgers upgraded earlier and later will differ.
+UPGRADE_STEPS = ((1, _step_baseline), (2, _step_retention), (3, _step_fingerprints))
+
+
+def _inferred_version(db):
+    """Where a ledger with no stamp (user_version 0) really stands, judged by what it contains."""
+    if not _has_table(db, 'requests'):
+        return 0  # empty file: a new ledger
+    if not _has_table(db, 'ledger_retention'):
+        return 1
+    return 3 if _additive_schema_current(db) else 2
+
+
+def _upgrade(db, target, retention_seconds, after=None):
+    """Run the steps above the ledger's version up to ``target`` and stamp it, in one write transaction.
+
+    The version is read again once the write lock is held, so a second process that opened the same ledger meanwhile
+    finds it done and runs nothing: no step is applied twice and a crash leaves either all of it or none. An
+    unversioned ledger gets only the steps its tables lack. ``after`` runs inside the transaction once a step ran."""
+    if _ledger_version(db) >= target:
+        return
+    with writer_transaction(db):
+        have = _ledger_version(db) or _inferred_version(db)
+        if have > LEDGER_SCHEMA_VERSION:
+            _refuse_newer(db.execute('PRAGMA database_list').fetchone()[2], have)
+        pending = [(version, step) for version, step in UPGRADE_STEPS if have < version <= target]
+        for _, step in pending:
+            step(db, retention_seconds)
+        if pending and after is not None:
+            after()
+        stamp = max(have, target)
+        if stamp != _ledger_version(db):
+            db.execute(f'PRAGMA user_version = {stamp}')
 
 
 def sweep_timing(db):
@@ -342,7 +465,9 @@ def maintain(db, path, max_bytes):
     with writer_transaction(db):
         ids = db.execute('''SELECT event_id FROM request_receipts WHERE retain_until < ?
                             ORDER BY retain_until LIMIT ?''', (now, PRUNE_BATCH)).fetchall()
-        legacy, = db.execute('SELECT legacy_retain_until FROM ledger_retention').fetchone()
+        # A ledger whose retention row is missing (written by an older `tokenscope demo`) has no legacy deadline.
+        row = db.execute('SELECT legacy_retain_until FROM ledger_retention').fetchone()
+        legacy = row[0] if row else None
         if not ids and legacy is not None and legacy < now:
             ids = db.execute('''SELECT r.event_id FROM requests r WHERE NOT EXISTS
                 (SELECT 1 FROM request_receipts a WHERE a.event_id = r.event_id) LIMIT ?''', (PRUNE_BATCH,)).fetchall()

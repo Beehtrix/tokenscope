@@ -280,6 +280,74 @@ def test_streaming_capture_is_completed_by_reingest(tmp_path):  # review 4
         assert db.execute('SELECT output_tokens FROM requests ORDER BY output_tokens').fetchall() == [(5,), (409,)]
 
 
+def test_partially_stored_response_is_upgraded_by_a_later_run(tmp_path):
+    """A response stored mid-stream (one content block > IN_PROGRESS s) used to keep its partial output_tokens forever
+    (docs/claude-code.md limit). A later run raises it, fills unknown input parts, never lowers anything, and adds
+    no second row."""
+    part = {'input_tokens': 2, 'output_tokens': 5}
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage=part)])  # aged file: stored at once, with 5
+    assert claudecode.ingest(proj, tmp_path / 'h')['written'] == 1
+    done = {'input_tokens': 2, 'cache_read_input_tokens': 100, 'cache_creation_input_tokens': 10, 'output_tokens': 409}
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage=part), asst(1, 'm1', 'r1', usage=done)])
+    out = claudecode.ingest(proj, tmp_path / 'h')
+    assert (out['calls'], out['written'], out['duplicates'], out['upgraded']) == (1, 0, 1, 1)
+    db_path = sdk.ledger_path(tmp_path / 'h', 'claude-code')
+    q = 'SELECT input_tokens, output_tokens, cached_input_tokens, cache_write_tokens FROM requests'
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(q).fetchall() == [(112, 409, 100, 10)]
+    again = claudecode.ingest(proj, tmp_path / 'h')  # idempotent
+    assert (again['written'], again['upgraded']) == (0, 0)
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage={'input_tokens': 1, 'output_tokens': 3})])  # an older copy
+    assert claudecode.ingest(proj, tmp_path / 'h')['upgraded'] == 0
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(q).fetchall() == [(112, 409, 100, 10)]
+
+
+def test_upgrade_is_skipped_on_dry_run_and_for_events_this_run_wrote(tmp_path):
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage={'output_tokens': 5})])
+    assert claudecode.ingest(proj, tmp_path / 'h', dry_run=True)['upgraded'] == 0
+    assert claudecode.ingest(proj, tmp_path / 'h')['upgraded'] == 0
+    # mixed batch: one stored-and-partial, one new -> one written, one upgraded
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage={'output_tokens': 50}), asst(1, 'm2', 'r2', usage={'output_tokens': 7})])
+    out = claudecode.ingest(proj, tmp_path / 'h')
+    assert (out['written'], out['duplicates'], out['upgraded']) == (1, 1, 1)
+
+
+def test_upgrade_never_writes_an_event_validation_rejects(tmp_path, monkeypatch):
+    home = tmp_path / 'h'
+    good = {'agent': 'claude-code', 'event_id': 'cc-x', 'kind': 'main', 'outcome': 'success', 'started_at': 1000.0, 'output_tokens': 5}
+    assert sdk.record_many([good], home) == (1, [])
+    bad = dict(good, output_tokens='999')  # wrong type: validate() rejects it
+    assert sdk.record_many([bad], home)[1]
+    assert claudecode._upgrade([bad], home) == 0
+    with sqlite3.connect(sdk.ledger_path(home, 'claude-code')) as db:
+        assert db.execute('SELECT output_tokens FROM requests').fetchall() == [(5,)]
+
+
+def test_upgrade_fills_input_parts_only_as_a_consistent_group(tmp_path):
+    """A stored input total with unknown parts is not given parts that do not add up to it."""
+    home = tmp_path / 'h'
+    assert sdk.record_many([{'agent': 'claude-code', 'event_id': 'cc-y', 'kind': 'main', 'outcome': 'success', 'started_at': 1000.0,
+                             'input_tokens': 10, 'output_tokens': 1}], home) == (1, [])
+    later = {'agent': 'claude-code', 'event_id': 'cc-y', 'kind': 'main', 'outcome': 'success', 'started_at': 1000.0, 'input_tokens': 500,
+             'cached_input_tokens': 400, 'cache_write_tokens': 50, 'output_tokens': 2}
+    assert claudecode._upgrade([later], home) == 1
+    with sqlite3.connect(sdk.ledger_path(home, 'claude-code')) as db:
+        assert db.execute('SELECT input_tokens, cached_input_tokens, cache_write_tokens, output_tokens FROM requests').fetchone() == (10, None, None, 2)
+
+
+def test_upgrade_failure_does_not_fail_an_ingest_that_committed(tmp_path, monkeypatch):
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage={'output_tokens': 5})])
+    claudecode.ingest(proj, tmp_path / 'h')
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', usage={'output_tokens': 9}), asst(1, 'm2', 'r2', usage={'output_tokens': 7})])
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(claudecode.core, 'connect_writer', locked)
+    out = claudecode.ingest(proj, tmp_path / 'h')
+    assert out['written'] == 1 and out['upgraded'] is None and out['issues'] == ['upgrade skipped: OperationalError']
+
+
 def test_merge_across_files_uses_max_and_fills_parts(tmp_path):  # review 4, 7
     full = {'input_tokens': 2, 'cache_read_input_tokens': 100, 'cache_creation_input_tokens': 10, 'output_tokens': 50}
     write(tmp_path, [asst(0, 'm1', 'r1', usage={'input_tokens': 2, 'output_tokens': 5})], name='a')
@@ -353,3 +421,133 @@ def test_waste_source_claude_code_ignores_hermes_rows(tmp_path, monkeypatch):  #
     monkeypatch.setattr(attrib, 'waste_report', lambda rows, res, *a, **k: seen.append([r['profile'] for r in rows]) or real(rows, res, *a, **k))
     assert main(['waste', '--source', 'claude-code', '--claude-dir', str(proj), '--home', str(home), '--json']) == 0
     assert seen == [['agent:claude-code']]
+
+# --- profile --source ----------------------------------------------------------------------------------------
+
+def test_profile_source_claude_code(tmp_path, capsys):
+    reads = [use('a', 'Read', file_path=f'/{SECRET}/a.py'), use('b', 'Read', file_path=f'/{SECRET}/a.py')]
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', reads), result(1, 'a', 'x' * 400), result(2, 'b', 'x' * 400),
+                            asst(3, 'm2', 'r2')])
+    home = tmp_path / 'h'
+    claudecode.ingest(proj, home)
+    sdk.record({'agent': 'other-agent', 'event_id': 'o1', 'outcome': 'success', 'started_at': time.time(),
+                'input_tokens': 9, 'output_tokens': 9}, home)
+    args = ['profile', '--source', 'claude-code', '--claude-dir', str(proj), '--home', str(home), '--days', '30']
+    assert main([*args, '--json']) == 0
+    text = capsys.readouterr().out
+    d = json.loads(text)
+    assert (d['calls'], d['profiles']) == (2, ['agent:claude-code'])  # usage limited to the same agent
+    assert d['consumers']['tools'][0]['tool'] == 'Read'
+    assert [f['kind'] for f in d['waste']['findings']] == ['repeated_file_reads']
+    assert main(args) == 0
+    text += capsys.readouterr().out
+    assert SECRET not in text and 'a.py' in text  # basenames only, never directories or the project slug
+
+
+def test_profile_source_claude_code_without_ledger(tmp_path, capsys):
+    proj = write(tmp_path, [asst(0, 'm1', 'r1')])
+    sdk.record({'agent': 'other-agent', 'event_id': 'o1', 'outcome': 'success', 'started_at': time.time(),
+                'input_tokens': 9, 'output_tokens': 9}, tmp_path / 'h')
+    assert main(['profile', '--source', 'claude-code', '--claude-dir', str(proj), '--home', str(tmp_path / 'h')]) == 3
+    assert 'tokenscope ingest claude-code' in capsys.readouterr().err
+
+
+def test_profile_collect_results_sources(tmp_path):
+    from tokenscope import profile
+
+    proj = write(tmp_path, [asst(0, 'm1', 'r1', [use('a', 'Bash', command='ls')]), result(1, 'a', 'x')])
+    home = tmp_path / 'h'
+    home.mkdir()
+    assert profile.collect_results(home, None, None) == []  # default hermes: transcripts untouched
+    assert len(profile.collect_results(home, None, None, 'claude-code', proj)) == 1
+    assert len(profile.collect_results(home, None, None, 'all', proj)) == 1
+    assert profile.collect_results(home, ['coder'], None, 'all', proj) == []  # --profile leaves agent:claude-code out
+
+
+def _hermes_home(home):
+    """A Hermes default-profile ledger row plus a state.db with a tool result, beside any Claude ledger."""
+    from tokenscope.core import record
+
+    record(home / 'tokenscope' / 'ledger.sqlite3', 'post_api_request',
+           {'api_request_id': 'h1', 'session_id': 'hermes-sess', 'started_at': time.time() - 60, 'ended_at': time.time() - 59,
+            'usage': {'input_tokens': 50, 'output_tokens': 5, 'prompt_tokens': 50}, 'provider': 'p'})
+    rd = json.dumps([{'id': 'h1', 'function': {'name': 'hermes_only_tool', 'arguments': '{}'}}])
+    with sqlite3.connect(home / 'state.db') as c:
+        c.execute('CREATE TABLE sessions (id, model, cwd, git_repo_root, parent_session_id)')
+        c.execute('CREATE TABLE messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp,'
+                  ' active INTEGER DEFAULT 1, id INTEGER PRIMARY KEY AUTOINCREMENT)')
+        c.executemany('INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp)'
+                      ' VALUES (?,?,?,?,?,?,?)', [('hermes-sess', 'assistant', '', None, rd, None, time.time() - 60),
+                                                  ('hermes-sess', 'tool', 'z' * 4000, 'h1', None, 'hermes_only_tool', time.time() - 59)])
+
+
+def _cc_home(tmp_path, bash=False):
+    calls = [use('a', 'Read', file_path=f'/{SECRET}/a.py'), use('b', 'Read', file_path=f'/{SECRET}/a.py')]
+    if bash:
+        calls.append(use('c', 'Bash', command=f'cat /{SECRET}/x'))
+    lines = [asst(0, 'm1', 'r1', calls), result(1, 'a', 'x' * 400), result(2, 'b', 'x' * 400)]
+    if bash:
+        lines.append(result(2, 'c', 'out'))
+    proj = write(tmp_path, [*lines, asst(3, 'm2', 'r2')])
+    home = tmp_path / 'h'
+    claudecode.ingest(proj, home)
+    return proj, home
+
+
+def test_profile_source_claude_code_excludes_hermes_rows_and_results(tmp_path, capsys):  # review 1
+    from tokenscope import profile
+
+    proj, home = _cc_home(tmp_path)
+    _hermes_home(home)
+    assert main(['profile', '--source', 'hermes', '--home', str(home), '--json']) == 0
+    seen = json.loads(capsys.readouterr().out)
+    assert 'hermes_only_tool' in json.dumps(seen['consumers']) and seen['calls'] >= 1  # the fixture is visible
+    assert main(['profile', '--source', 'claude-code', '--claude-dir', str(proj), '--home', str(home), '--json']) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d['profiles'] == ['agent:claude-code'] and d['calls'] == 2
+    assert 'hermes_only_tool' not in json.dumps(d['consumers'])
+    res = profile.collect_results(home, ['agent:claude-code'], None, 'all', proj)
+    assert res and {r['tool'] for r in res} == {'Read'}
+
+
+def test_profile_source_claude_code_rejects_conflicting_profile(tmp_path, capsys):  # review 2
+    proj, home = _cc_home(tmp_path)
+    base = ['profile', '--source', 'claude-code', '--claude-dir', str(proj), '--home', str(home)]
+    assert main([*base, '--profile', 'coder']) == 2
+    assert 'agent:claude-code only' in capsys.readouterr().err
+    assert main([*base, '--profile', 'agent:claude-code']) == 0  # naming the agent is fine
+
+
+def test_profile_claude_code_commands_never_print_paths_or_commands(tmp_path, capsys):  # review 3 + 4
+    proj, home = _cc_home(tmp_path, bash=True)
+    base = ['profile', '--source', 'claude-code', '--claude-dir', str(proj), '--home', str(home)]
+    outs = []
+    for extra in ([], ['--json']):
+        assert main([*base, *extra]) == 0
+        outs.append(capsys.readouterr().out)
+    sid8 = sources_sid8(SID)
+    assert main([*base, '--session', sid8]) == 0
+    timeline = capsys.readouterr().out
+    assert main([*base, '--session', sid8, '--json']) == 0
+    sj = capsys.readouterr().out
+    outs += [timeline, sj]
+    for o in outs:
+        assert SECRET not in o
+    tools = {t['tool'] for c in json.loads(sj)['timeline'] for t in c['tools']}
+    assert {'Read', 'Bash'} <= tools  # tool results land between the calls: the transcript session id matches the ledger's
+
+
+def test_profile_source_all_without_claude_dir(tmp_path, capsys):  # review 5
+    home = tmp_path / 'h'
+    _hermes_home(home)
+    cmd = ['profile', '--home', str(home), '--json']
+    assert main(cmd) == 0
+    plain = json.loads(capsys.readouterr().out)
+    assert main([*cmd, '--source', 'all', '--claude-dir', str(tmp_path / 'nope')]) == 0
+    assert json.loads(capsys.readouterr().out)['consumers'] == plain['consumers']
+
+
+def sources_sid8(sid):
+    from tokenscope import sources
+
+    return sources.sid8(sid)

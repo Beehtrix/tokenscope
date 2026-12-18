@@ -14,10 +14,11 @@ import sqlite3
 import sys
 import time
 from collections import Counter
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import sdk
+from . import core, sdk, sources
 from .sources import _words, command_family, distinctive
 
 AGENT = 'claude-code'
@@ -41,7 +42,7 @@ def _s(v):
 _isjunction = getattr(os.path, 'isjunction', lambda p: False)  # Python 3.12+; older: junctions are not detected
 
 
-def transcripts(claude_dir, skipped=None):
+def transcripts(claude_dir, skipped=None, suffixes=('.jsonl',)):
     """Every ``*.jsonl`` under the directory: ``<slug>/<session>.jsonl`` and ``<slug>/<session>/subagents/*.jsonl``.
     Symlinks and junctions (files or directories) and anything resolving outside the directory are not followed;
     they are counted in ``skipped['link']``, unreadable directories in ``skipped['unreadable_dir']``."""
@@ -68,7 +69,7 @@ def transcripts(claude_dir, skipped=None):
         skipped['link'] += len(dirs) - len(kept)
         dirs[:] = kept
         for n in names:
-            if not n.endswith('.jsonl'):
+            if not n.endswith(suffixes):
                 continue
             path = Path(here, n)
             try:
@@ -84,10 +85,10 @@ def transcripts(claude_dir, skipped=None):
 MAX_LINE = 16 * 1024 * 1024  # characters; a longer transcript line is skipped without being held in memory
 
 
-def _lines(path, skipped):
-    """JSON objects of one transcript, streamed. Corrupt, oversize or non-object lines are counted, never shown."""
+def _lines(path, skipped, keep=None, opener=open):
+    """JSON objects of one transcript, streamed (only lines containing a ``keep`` substring, if given). Corrupt, oversize or non-object lines are counted, never shown."""
     try:
-        with open(path, encoding='utf-8', errors='replace') as fh:
+        with opener(path, encoding='utf-8', errors='replace') as fh:
             while raw := fh.readline(MAX_LINE):
                 if not raw.endswith('\n') and len(raw) >= MAX_LINE:
                     while (chunk := fh.readline(1 << 20)) and not chunk.endswith('\n'):
@@ -95,6 +96,8 @@ def _lines(path, skipped):
                     skipped['oversize_line'] += 1
                     continue
                 if not raw.strip():
+                    continue
+                if keep and not any(k in raw for k in keep):
                     continue
                 try:
                     obj = json.loads(raw)
@@ -208,15 +211,66 @@ def ingest(claude_dir, home=None, since_days=None, dry_run=False, now=None):
             events.append(e)
         except ValueError:
             skipped['rejected_invalid'] += 1
-    calls, written, rejected = len(events), 0, 0
+    calls, written, rejected, upgraded, issues = len(events), 0, 0, 0, []
     if events and not dry_run:
         written, bad = sdk.record_many(events, home)
         rejected = len(bad)
         skipped['rejected_invalid'] += rejected
+        if calls - written - rejected > 0:  # some were already stored: complete any that were stored mid-stream
+            rejected_at = {i for i, _ in bad}
+            try:
+                upgraded = _upgrade([e for i, e in enumerate(events) if i not in rejected_at], home)
+            except (OSError, sqlite3.Error) as exc:  # the new rows are committed; report, don't fail
+                upgraded = None
+                issues.append(f'upgrade skipped: {type(exc).__name__}')
     merged = skipped.pop('merged_repeat_lines', 0)  # repeated lines of one response: informational, not skipped calls
     skipped = {k: v for k, v in sorted(skipped.items()) if v}
     return {'files': len(files), 'calls': calls, 'merged_lines': merged, 'written': written,
-            'duplicates': 0 if dry_run else calls - written - rejected, 'skipped': skipped, 'dry_run': dry_run}
+            'duplicates': 0 if dry_run else calls - written - rejected, 'upgraded': upgraded, 'skipped': skipped,
+            'dry_run': dry_run, **({'issues': issues} if issues else {})}
+
+
+# A stored response is only ever completed, never rewritten: output_tokens grows while a response streams, so a larger
+# value is the more complete one. The input group (total, cache read, cache write) is filled only as a whole and only
+# when the stored total is unknown, so a known total never gains parts that do not add up to it. Nothing is lowered
+# and no row is added: re-running ingest stays idempotent and an older copy of a transcript cannot undo a later run.
+_UPGRADE = """UPDATE requests SET
+    output_tokens = CASE WHEN :out IS NOT NULL AND (output_tokens IS NULL OR output_tokens < :out) THEN :out ELSE output_tokens END,
+    input_tokens = CASE WHEN input_tokens IS NULL THEN :inp ELSE input_tokens END,
+    cached_input_tokens = CASE WHEN input_tokens IS NULL THEN :cached ELSE cached_input_tokens END,
+    cache_write_tokens = CASE WHEN input_tokens IS NULL THEN :write ELSE cache_write_tokens END
+WHERE event_id = :id AND ((:out IS NOT NULL AND (output_tokens IS NULL OR output_tokens < :out))
+    OR (input_tokens IS NULL AND :inp IS NOT NULL))"""
+_UPGRADE_BATCH = 500  # statements per transaction: a re-ingest of a long history never holds the writer lock long
+
+
+def _upgrade(events, home):
+    """Complete already-stored rows of these events (see _UPGRADE); returns how many rows changed. Only events that
+    pass ``sdk.validate`` are used, and only their normalised fields."""
+    path = sdk.ledger_path(sources.hermes_home(home), AGENT)
+    if not path.is_file():
+        return 0
+    params = []
+    for event in events:
+        try:
+            e = sdk.validate(event)
+        except ValueError:
+            continue
+        params.append({'id': e['event_id'], 'out': e['output_tokens'], 'inp': e['input_tokens'],
+                       'cached': e['cached_input_tokens'], 'write': e['cache_write_tokens']})
+    if not params:
+        return 0
+    changed, max_bytes = 0, sdk.max_ledger_bytes()
+    with closing(core.connect_writer(path, max_bytes=max_bytes, retention_seconds=sdk.retention_window())) as db:
+        for i in range(0, len(params), _UPGRADE_BATCH):
+            with core.writer_transaction(db):
+                for p in params[i:i + _UPGRADE_BATCH]:
+                    changed += db.execute(_UPGRADE, p).rowcount
+                if changed:
+                    core.admit(db, path.resolve(), max_bytes, reserve=core.HEALTH_RESERVE)
+        with suppress(OSError, sqlite3.Error):  # housekeeping only, as in sdk.record_many
+            core.maintain(db, path.resolve(), max_bytes)
+    return changed
 
 
 def run(args):

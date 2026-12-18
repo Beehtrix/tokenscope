@@ -5,13 +5,13 @@ from pathlib import Path
 
 from .diagnose import DEFAULT_WEIGHTS, LABEL, _bucket, _multiplier, usage_known
 from .diagnose import weighted as _weighted
-from .sources import sid8
+from .sources import READ_TOOLS, sid8
 
 TOOL_NOTE = ('result tokens = chars/4 (estimate); re-read = result tokens x later assistant turns, counted only up to '
              'a detected compression summary; where none is detectable it is an upper bound')
 NO_PROJECT = 'no project (home folder)'
 SHELL_TOOLS = frozenset({'terminal', 'Bash', 'PowerShell'})  # Hermes / Claude Code shell tools: report command families
-READ_TOOLS = frozenset({'read_file', 'Read'})  # whole-file reads: repeated reads of one path are waste
+# READ_TOOLS (whole-file reads: repeated reads of one path are waste) lives in sources; re-exported here.
 
 
 def tool_group(name):
@@ -119,6 +119,10 @@ def projects_report(rows, meta, weights=None, home_dir=None, top=8, multipliers=
 
 HEURISTIC_NOTE = ('unreferenced large results are a heuristic: no later assistant text or tool arguments in the session '
                   'shared a file name or id-like token with the result; results without such tokens are not judged')
+
+
+# the only ledger columns waste_report reads: callers can load just these (sources.load_requests(columns=...))
+WASTE_COLUMNS = ('kind', 'session_id', 'cache_write_tokens', 'started_at', 'ended_at')
 
 
 def waste_report(rows, results, threshold_tokens=20_000, rebuild_min=30_000):
